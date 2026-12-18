@@ -1,7 +1,9 @@
 /**
  * Claude Code running inside an E2B sandbox via the AI SDK harness:
  *
- *   const agent = new HarnessAgent({ harness: createClaudeCode(), sandbox: createE2BSandbox() });
+ *   const agent = new HarnessAgent({ harness: createClaudeCode() });
+ *   const sandboxSession = await createE2BSandbox().createSession();
+ *   const session = await agent.createSession({ sandboxSession });
  *
  * Claude Code runs *inside* an E2B sandbox; the host talks to it over the
  * harness bridge (a WebSocket to a port the sandbox exposes via getPortUrl).
@@ -21,28 +23,34 @@ import { createE2BSandbox } from '@e2b/ai-sdk-sandbox';
 
 const agent = new HarnessAgent({
   harness: createClaudeCode({
-    auth: { anthropic: { apiKey: process.env.ANTHROPIC_API_KEY! } },
-    model: process.env.MODEL ?? 'claude-haiku-4-5',
+    auth: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY! },
     // First boot installs the claude-code CLI inside the sandbox via pnpm; give it room.
     startupTimeoutMs: 300_000,
   }),
-  sandbox: createE2BSandbox({
-    // Built by build-template.ts (base image + pnpm + 2GB RAM).
-    template: process.env.E2B_TEMPLATE ?? 'pnpm-base',
-    ports: [4000], // bridge port — the adapter binds to ports[0]
-    timeoutMs: 30 * 60 * 1000,
-  }),
+  model: process.env.MODEL ?? 'claude-haiku-4-5',
 });
 
+const sandboxSession = await createE2BSandbox({
+  // Built by build-template.ts (base image + pnpm + 2GB RAM).
+  template: process.env.E2B_TEMPLATE ?? 'pnpm-base',
+  ports: [4000], // bridge port — the adapter binds to ports[0]
+  timeoutMs: 30 * 60 * 1000,
+}).createSession();
+
 console.log('Creating harness session (boots Claude Code inside E2B)…');
-const session = await agent.createSession();
 try {
-  const result = await agent.generate({
-    session,
-    prompt: 'Write fizzbuzz.js and run it with node. Show me the output.',
-  });
-  console.log('\n=== Claude Code result ===\n');
-  console.log(result.text);
+  const session = await agent.createSession({ sandboxSession });
+  try {
+    const result = await agent.generate({
+      session,
+      prompt: 'Write fizzbuzz.js and run it with node. Show me the output.',
+    });
+    console.log('\n=== Claude Code result ===\n');
+    console.log(result.text);
+  } finally {
+    await session.destroy();
+  }
 } finally {
-  await session.destroy();
+  // The agent leaves a caller-provided sandbox running; kill it here.
+  await sandboxSession.destroy();
 }

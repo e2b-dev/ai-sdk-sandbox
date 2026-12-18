@@ -1,10 +1,25 @@
 import {
   extractLines,
-  type Experimental_SandboxSession,
+  type Experimental_SandboxDeleteFileOptions,
+  type Experimental_SandboxDirectoryEntry,
+  type Experimental_SandboxFileStat,
+  type Experimental_SandboxListDirectoryOptions,
   type Experimental_SandboxProcess,
+  type Experimental_SandboxSession,
+  type Experimental_SandboxSpawnOptions,
+  type Experimental_SandboxSpawnOptionsWithStdin,
+  type Experimental_SandboxSpawnOptionsWithoutStdin,
+  type Experimental_SandboxStatOptions,
+  type Experimental_WritableSandboxProcess,
 } from '@ai-sdk/provider-utils';
-import { Sandbox, CommandExitError, FileNotFoundError } from 'e2b';
-import type { CommandStartOpts } from 'e2b';
+import {
+  Sandbox,
+  CommandExitError,
+  FileNotFoundError,
+  FileType,
+  InvalidArgumentError,
+} from 'e2b';
+import type { CommandStartOpts, EntryInfo } from 'e2b';
 
 /**
  * `Experimental_SandboxSession` implementation backed by an E2B `Sandbox`. This
@@ -98,34 +113,149 @@ export class E2BSandboxSession implements Experimental_SandboxSession {
     }
   }
 
+  // `stdin: true` keeps E2B's stdin open and returns a handle with a writable
+  // `stdin` stream; otherwise stdin is closed and the handle has no `stdin`.
+  spawn(
+    options: Experimental_SandboxSpawnOptionsWithStdin,
+  ): Promise<Experimental_WritableSandboxProcess>;
+  spawn(
+    options: Experimental_SandboxSpawnOptionsWithoutStdin,
+  ): Promise<Experimental_SandboxProcess>;
+  spawn(
+    options: Experimental_SandboxSpawnOptions,
+  ): Promise<Experimental_SandboxProcess | Experimental_WritableSandboxProcess>;
   async spawn({
     command,
     workingDirectory,
     env,
     abortSignal,
-  }: {
-    command: string;
-    workingDirectory?: string;
-    env?: Record<string, string>;
-    abortSignal?: AbortSignal;
-  }): Promise<Experimental_SandboxProcess> {
+    stdin = false,
+  }: Experimental_SandboxSpawnOptions): Promise<
+    Experimental_SandboxProcess | Experimental_WritableSandboxProcess
+  > {
     abortSignal?.throwIfAborted();
 
     // E2B streams a background command's output through onStdout/onStderr
     // callbacks, so the process helper supplies them and we wire them into the
     // command's start options.
-    return createSandboxProcess(abortSignal, ({ onStdout, onStderr }) => {
-      const opts: CommandStartOpts & { background: true } = {
-        background: true,
-        envs: env,
-        timeoutMs: 0, // disable E2B's 60s default; spawned processes are long-lived.
-        onStdout,
-        onStderr,
-        signal: abortSignal,
-        ...(workingDirectory !== undefined ? { cwd: workingDirectory } : {}),
-      };
-      return this.sandbox.commands.run(command, opts);
-    });
+    return createSandboxProcess(
+      abortSignal,
+      stdin,
+      ({ onStdout, onStderr }) => {
+        const opts: CommandStartOpts & { background: true } = {
+          background: true,
+          envs: env,
+          timeoutMs: 0, // disable E2B's 60s default; spawned processes are long-lived.
+          onStdout,
+          onStderr,
+          signal: abortSignal,
+          ...(stdin ? { stdin: true } : {}),
+          ...(workingDirectory !== undefined ? { cwd: workingDirectory } : {}),
+        };
+        return this.sandbox.commands.run(command, opts);
+      },
+    );
+  }
+
+  // E2B's `getInfo` stats the link itself: for a symlink it reports the
+  // target's type plus `symlinkTarget`, but the link's own size. The contract
+  // follows links, so a symlink is re-stat'ed at its resolved target.
+  async stat({
+    path,
+    abortSignal,
+  }: Experimental_SandboxStatOptions): Promise<Experimental_SandboxFileStat | null> {
+    abortSignal?.throwIfAborted();
+    let info = await this.getInfoOrNull(path, abortSignal);
+    if (info?.symlinkTarget != null) {
+      info = await this.getInfoOrNull(info.symlinkTarget, abortSignal);
+    }
+    if (info == null) {
+      return null;
+    }
+    return {
+      type:
+        info.type === FileType.FILE
+          ? 'file'
+          : info.type === FileType.DIR
+            ? 'directory'
+            : 'other',
+      size: info.size,
+    };
+  }
+
+  // Lists one level (`depth: 1`). Symlinks are reported as `symlink`, not as
+  // their target's type. A missing directory resolves to `null`; a path that
+  // is not a directory rejects (E2B raises `InvalidArgumentError`).
+  async listDirectory({
+    path,
+    abortSignal,
+  }: Experimental_SandboxListDirectoryOptions): Promise<
+    Experimental_SandboxDirectoryEntry[] | null
+  > {
+    abortSignal?.throwIfAborted();
+    let entries: EntryInfo[];
+    try {
+      entries = await this.sandbox.files.list(path, {
+        depth: 1,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof FileNotFoundError) {
+        return null;
+      }
+      throw error;
+    }
+    return entries.map(entry => ({
+      name: entry.name,
+      type:
+        entry.symlinkTarget != null || entry.type === FileType.SYMLINK
+          ? 'symlink'
+          : entry.type === FileType.FILE
+            ? 'file'
+            : entry.type === FileType.DIR
+              ? 'directory'
+              : 'other',
+    }));
+  }
+
+  // E2B's `remove` deletes directories recursively, so a directory is refused
+  // here first. A symlink to a directory is removed as a link.
+  async deleteFile({
+    path,
+    abortSignal,
+  }: Experimental_SandboxDeleteFileOptions): Promise<boolean> {
+    abortSignal?.throwIfAborted();
+    const info = await this.getInfoOrNull(path, abortSignal);
+    if (info == null) {
+      return false;
+    }
+    if (info.symlinkTarget == null && info.type === FileType.DIR) {
+      throw new InvalidArgumentError(
+        `Cannot delete "${path}": it is a directory.`,
+      );
+    }
+    await this.sandbox.files.remove(
+      path,
+      abortSignal ? { signal: abortSignal } : undefined,
+    );
+    return true;
+  }
+
+  private async getInfoOrNull(
+    path: string,
+    abortSignal: AbortSignal | undefined,
+  ): Promise<EntryInfo | null> {
+    try {
+      return await this.sandbox.files.getInfo(
+        path,
+        abortSignal ? { signal: abortSignal } : undefined,
+      );
+    } catch (error) {
+      if (error instanceof FileNotFoundError) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async readFile({
@@ -254,21 +384,26 @@ type BackgroundCommand = {
   pid: number;
   wait: () => Promise<{ exitCode: number }>;
   kill: () => Promise<unknown>;
+  sendStdin: (data: Uint8Array) => Promise<void>;
+  closeStdin: () => Promise<void>;
 };
 
 /**
  * Adapt an E2B background command to an `Experimental_SandboxProcess`. The
  * caller's `start` receives `onStdout`/`onStderr` to wire into the command and
  * returns the handle; output is re-encoded onto Web `ReadableStream`s, which
- * close once the process is awaited or killed.
+ * close once the process is awaited or killed. With `stdin`, the handle also
+ * gets a `WritableStream` whose writes go to `sendStdin` and whose close sends
+ * EOF via `closeStdin` (the process keeps running).
  */
 async function createSandboxProcess(
   abortSignal: AbortSignal | undefined,
+  stdin: boolean,
   start: (handlers: {
     onStdout: (data: string) => void;
     onStderr: (data: string) => void;
   }) => Promise<BackgroundCommand>,
-): Promise<Experimental_SandboxProcess> {
+): Promise<Experimental_SandboxProcess | Experimental_WritableSandboxProcess> {
   const encoder = new TextEncoder();
   let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
   let stderrController!: ReadableStreamDefaultController<Uint8Array>;
@@ -344,7 +479,7 @@ async function createSandboxProcess(
       .catch(() => {});
   }
 
-  return {
+  const sandboxProcess: Experimental_SandboxProcess = {
     pid: handle.pid,
     stdout,
     stderr,
@@ -366,5 +501,15 @@ async function createSandboxProcess(
       await handle.kill();
       // The process exit (above) drives stream closure.
     },
+  };
+  if (!stdin) {
+    return sandboxProcess;
+  }
+  return {
+    ...sandboxProcess,
+    stdin: new WritableStream<Uint8Array>({
+      write: chunk => handle.sendStdin(chunk),
+      close: () => handle.closeStdin(),
+    }),
   };
 }

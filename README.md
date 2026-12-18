@@ -99,16 +99,18 @@ egress proxy transforms HTTPS requests only. Network policies remain
 authoritative over which hosts can be reached. See
 `examples/request-transformations.ts` for a live end-to-end check.
 
-### Running an agent (Claude Code, Codex)
+### Running an agent (Claude Code, Codex, Pi)
 
 ```ts
-const agent = new HarnessAgent({
-  harness: createClaudeCode(),
-  sandbox: createE2BSandbox({
-    template: 'pnpm-base', // base image + pnpm + 2GB, built via build-template.ts
-    ports: [4000],
-  }),
-});
+const agent = new HarnessAgent({ harness: createClaudeCode() });
+
+const sandboxSession = await createE2BSandbox({
+  template: 'pnpm-base', // base image + pnpm + 2GB, built via build-template.ts
+  ports: [4000],
+}).createSession();
+
+const session = await agent.createSession({ sandboxSession });
+// The agent leaves the sandbox to you: call sandboxSession.destroy() when done.
 ```
 
 One thing to know about templates: the claude-code adapter installs its own pinned CLI and bridge inside the sandbox with pnpm (it doesn't use a system `claude`). That install pulls claude-code's ~238 MB native binary, and pnpm staging it peaks around 1.5 GB — so the sandbox needs pnpm **and** ~2 GB of RAM. E2B RAM is fixed at template-build time (you can't set it per sandbox), so build a 2 GB template with pnpm baked in via `examples/build-template.ts` and pass its name. A full, runnable version lives in `examples/harness.ts`.
