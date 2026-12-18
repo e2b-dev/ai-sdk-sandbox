@@ -1,8 +1,4 @@
 import { createHash } from 'node:crypto';
-import type {
-  HarnessV1NetworkSandboxSession,
-  HarnessV1SandboxProvider,
-} from '@ai-sdk/harness';
 import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/provider-utils';
 import { ConnectionConfig, Sandbox } from 'e2b';
 import type { SandboxOpts } from 'e2b';
@@ -151,18 +147,22 @@ async function resolveWorkingDirectory(
 
 export function createE2BSandbox(
   settings: E2BSandboxSettings = {} as E2BSandboxSettings,
-): HarnessV1SandboxProvider {
+): E2BSandboxProvider {
   return new E2BSandboxProvider(settings);
 }
 
 /**
- * `HarnessV1SandboxProvider` implementation backed by E2B Sandboxes. Construct
- * one via {@link createE2BSandbox} at module scope and pass it to a
- * `HarnessAgent` (or call `createSession()` directly for raw access to a
- * network sandbox session). The constructor performs no I/O; the sandbox is
- * created (or connected) when `createSession()` / `resumeSession()` is called.
+ * Sandbox provider backed by E2B Sandboxes. Construct one via
+ * {@link createE2BSandbox} and call `createSession()` for a network sandbox
+ * session to hand to `HarnessAgent.createSession({ sandboxSession })`. The
+ * constructor performs no I/O; the sandbox is created (or connected) when
+ * `createSession()` / `resumeSession()` is called.
+ *
+ * Its shape matches the `HarnessV1SandboxProvider` interface that
+ * `@ai-sdk/harness` exported before 1.0.200, so it still works as the
+ * `sandbox` setting of a `HarnessAgent` from those versions.
  */
-export class E2BSandboxProvider implements HarnessV1SandboxProvider {
+export class E2BSandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1' as const;
   readonly providerId = E2B_PROVIDER_ID;
   readonly bridgePorts?: ReadonlyArray<number>;
@@ -306,7 +306,7 @@ export class E2BSandboxProvider implements HarnessV1SandboxProvider {
       session: SandboxSession,
       opts: { abortSignal?: AbortSignal },
     ) => Promise<void>;
-  }): Promise<HarnessV1NetworkSandboxSession> => {
+  }): Promise<E2BNetworkSandboxSession> => {
     options?.abortSignal?.throwIfAborted();
 
     // Wrap-existing mode: reuse the caller's sandbox, no lifecycle ownership.
@@ -418,7 +418,7 @@ export class E2BSandboxProvider implements HarnessV1SandboxProvider {
   resumeSession = async (options: {
     sessionId: string;
     abortSignal?: AbortSignal;
-  }): Promise<HarnessV1NetworkSandboxSession> => {
+  }): Promise<E2BNetworkSandboxSession> => {
     options.abortSignal?.throwIfAborted();
 
     // Wrap-existing case: caller owns the sandbox. Same session as createSession.
