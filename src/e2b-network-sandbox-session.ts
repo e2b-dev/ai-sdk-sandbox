@@ -9,6 +9,7 @@ import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/prov
 import { ALL_TRAFFIC } from 'e2b';
 import type {
   Sandbox,
+  SandboxEgressProxyOpts,
   SandboxNetworkInfo,
   SandboxNetworkRules,
   SandboxNetworkUpdate,
@@ -36,6 +37,8 @@ export class E2BNetworkSandboxSession
   readonly defaultWorkingDirectory: string;
   private exposedPorts: number[];
   private readonly ownsLifecycle: boolean;
+  private readonly egressProxy?: SandboxEgressProxyOpts;
+  private readonly resumed: boolean;
   private stopped = false;
   private destroyed = false;
 
@@ -44,6 +47,10 @@ export class E2BNetworkSandboxSession
     workingDirectory: string;
     ports?: ReadonlyArray<number>;
     ownsLifecycle: boolean;
+    /** The sandbox's proxy. Needed to change egress rules without dropping it. */
+    egressProxy?: SandboxEgressProxyOpts;
+    /** Whether an earlier session may have left rules on this sandbox. */
+    resumed?: boolean;
   }) {
     super(input.sandbox);
     this.id = input.sandbox.sandboxId;
@@ -52,6 +59,8 @@ export class E2BNetworkSandboxSession
     this.defaultWorkingDirectory = input.workingDirectory;
     this.exposedPorts = [...(input.ports ?? [])];
     this.ownsLifecycle = input.ownsLifecycle;
+    this.egressProxy = input.egressProxy;
+    this.resumed = input.resumed ?? false;
   }
 
   get ports(): ReadonlyArray<number> {
@@ -98,6 +107,10 @@ export class E2BNetworkSandboxSession
    * E2B matches by host only: `path` limits, and `method` limits on credential
    * rules, are not enforced. Every HTTPS request to the host gets the headers,
    * so use a credential that is safe for the whole host.
+   *
+   * On a resumed session this replaces every rule on the sandbox, including
+   * creation-time ones: E2B doesn't record which session added a rule, and
+   * keeping them all would leave a revoked credential active.
    */
   setRequestTransformations = async (
     transformations: ReadonlyArray<HarnessV2RequestTransformation>,
@@ -107,6 +120,7 @@ export class E2BNetworkSandboxSession
       this.pushNetwork({
         policy: this.policyUpdate,
         transformations: replacementTransformations,
+        keepBaselineRules: !this.resumed,
       }),
     );
   };
@@ -135,6 +149,7 @@ export class E2BNetworkSandboxSession
   // replace-all updates, and state commits only after the update succeeds.
   private policyUpdate: SandboxNetworkUpdate | null = null;
   private transformations: HarnessV2RequestTransformation[] = [];
+  private keepBaselineRules = true;
   private baselinePromise: Promise<{
     network: SandboxNetworkInfo | undefined;
     // Top-level on SandboxInfo, not part of `network` — captured separately
@@ -174,10 +189,13 @@ export class E2BNetworkSandboxSession
   private pushNetwork = async (candidate: {
     policy: SandboxNetworkUpdate | null;
     transformations: HarnessV2RequestTransformation[];
+    keepBaselineRules?: boolean;
   }): Promise<void> => {
     const baseline = await this.getBaseline();
+    const keepBaselineRules = candidate.keepBaselineRules ?? this.keepBaselineRules;
     // A policy set through this session replaces the baseline allow/deny
-    // lists; baseline rules always persist underneath the managed ones.
+    // lists; baseline rules persist underneath the managed ones until a
+    // resumed session replaces them.
     const access: SandboxNetworkUpdate = candidate.policy ?? {
       allowOut: baseline.network?.allowOut,
       denyOut: baseline.network?.denyOut,
@@ -185,11 +203,39 @@ export class E2BNetworkSandboxSession
     };
     await this.sandbox.updateNetwork({
       ...access,
-      rules: toE2BRules(baseline.network?.rules, candidate.transformations),
+      dnsServers: baseline.network?.dnsServers,
+      egressProxy: this.resolveEgressProxy(baseline.network),
+      rules: toE2BRules(
+        keepBaselineRules ? baseline.network?.rules : undefined,
+        candidate.transformations,
+      ),
     });
+    this.keepBaselineRules = keepBaselineRules;
     this.policyUpdate = candidate.policy;
     this.transformations = candidate.transformations;
   };
+
+  // An update without `egressProxy` sends traffic out directly, and E2B never
+  // returns the proxy's password or CA certificate. Fail rather than bypass it.
+  private resolveEgressProxy(
+    network: SandboxNetworkInfo | undefined,
+  ): SandboxEgressProxyOpts | undefined {
+    const current = network?.egressProxy;
+    if (current == null) {
+      return undefined;
+    }
+    if (this.egressProxy != null) {
+      return this.egressProxy;
+    }
+    if (current.username != null || current.tls != null) {
+      throw new HarnessCapabilityUnsupportedError({
+        harnessId: E2B_PROVIDER_ID,
+        message:
+          'This sandbox uses an egress proxy with credentials or TLS. Pass the same `egressProxy` to resumeE2BNetworkSandboxSession to change its network rules.',
+      });
+    }
+    return { address: current.address };
+  }
 
   // E2B reaches any listening port via getHost(), so "exposing" a port is just
   // advertising it on `ports`. Full-replacement semantics per the spec. There's

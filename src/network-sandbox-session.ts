@@ -3,7 +3,7 @@ import {
   type HarnessV1SandboxSessionCreateOptions,
   type HarnessV1SandboxSessionResumeOptions,
 } from '@ai-sdk/harness';
-import type { ConnectionOpts, SandboxOpts } from 'e2b';
+import type { ConnectionOpts, SandboxEgressProxyOpts, SandboxOpts } from 'e2b';
 import type { E2BNetworkSandboxSession } from './e2b-network-sandbox-session';
 import { connectSession, createE2BSandbox } from './e2b-sandbox';
 
@@ -14,7 +14,10 @@ export type E2BNetworkSandboxSessionCreateOptions =
       e2bTemplate?: string;
       /** Ports advertised on `session.ports`. Not needed by 2.x harnesses. */
       ports?: ReadonlyArray<number>;
-      /** Shell commands run once on a fresh sandbox, before `template`. */
+      /**
+       * Shell commands run once, before `template`. With `template` they become
+       * part of the shared snapshot, so they can't read this call's `envs`.
+       */
       setupCommands?: ReadonlyArray<string>;
     }
   >;
@@ -25,6 +28,8 @@ export type E2BNetworkSandboxSessionResumeOptions =
       /** Time to keep the resumed sandbox alive. Defaults to 30 minutes. */
       timeoutMs?: number;
       ports?: ReadonlyArray<number>;
+      /** Required when the sandbox was created with a proxy that has credentials or TLS. */
+      egressProxy?: SandboxEgressProxyOpts;
     }
   >;
 
@@ -58,7 +63,7 @@ export async function createE2BNetworkSandboxSession(
           // The snapshot contains the base template and setup, so key it on them.
           identity: JSON.stringify([
             template.identity,
-            e2bTemplate ?? null,
+            e2bTemplate ?? (settings.mcp != null ? 'mcp-gateway' : null),
             settings.setupCommands ?? [],
           ]),
           onFirstCreate: (session, opts) => template.prepare({ session, ...opts }),
@@ -74,7 +79,15 @@ export async function createE2BNetworkSandboxSession(
 export async function resumeE2BNetworkSandboxSession(
   options: E2BNetworkSandboxSessionResumeOptions,
 ): Promise<E2BNetworkSandboxSession> {
-  const { sandboxId, abortSignal, timeoutMs, ports, ...connection } = options;
+  const { sandboxId, abortSignal, timeoutMs, ports, egressProxy, ...connection } =
+    options;
   abortSignal?.throwIfAborted();
-  return connectSession({ sandboxId, connection, timeoutMs, ports, abortSignal });
+  return connectSession({
+    sandboxId,
+    connection,
+    timeoutMs,
+    ports,
+    egressProxy,
+    abortSignal,
+  });
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/provider-utils';
 import { ConnectionConfig, Sandbox } from 'e2b';
-import type { ConnectionOpts, SandboxOpts } from 'e2b';
+import type { ConnectionOpts, SandboxEgressProxyOpts, SandboxOpts } from 'e2b';
 import packageJson from '../package.json' with { type: 'json' };
 import { E2BNetworkSandboxSession } from './e2b-network-sandbox-session';
 import { E2BSandboxSession } from './e2b-sandbox-session';
@@ -95,7 +95,9 @@ const IDENTITY_METADATA_KEY = 'aiSdkIdentity';
 
 const DEFAULT_WORKING_DIRECTORY = '/home/user';
 
-const SNAPSHOT_NAME_PREFIX = 'ai-sdk-harness';
+// Bump to stop reusing snapshots built by older versions. Up to 0.4.0 they
+// could contain the envs of the session that built them.
+const SNAPSHOT_NAME_PREFIX = 'ai-sdk-harness-v2';
 /** How long to wait for another process to finish saving the same snapshot. */
 const SNAPSHOT_RACE_WAIT_MS = 30_000;
 const SNAPSHOT_CACHE_KEY = Symbol.for('ai-sdk.harness.e2b-snapshot-names');
@@ -157,9 +159,11 @@ export async function connectSession(options: {
   connection: ConnectionOpts;
   timeoutMs?: number;
   ports?: ReadonlyArray<number>;
+  egressProxy?: SandboxEgressProxyOpts;
   abortSignal?: AbortSignal;
 }): Promise<E2BNetworkSandboxSession> {
-  const { sandboxId, connection, timeoutMs, ports, abortSignal } = options;
+  const { sandboxId, connection, timeoutMs, ports, egressProxy, abortSignal } =
+    options;
   const sandbox = await Sandbox.connect(sandboxId, {
     ...connection,
     timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
@@ -170,6 +174,8 @@ export async function connectSession(options: {
     workingDirectory: await resolveWorkingDirectory(sandbox, abortSignal),
     ports,
     ownsLifecycle: true,
+    egressProxy,
+    resumed: true,
   });
 }
 
@@ -249,6 +255,32 @@ export class E2BSandboxProvider {
     };
   }
 
+  private get egressProxy(): SandboxEgressProxyOpts | undefined {
+    return isWrapSettings(this.settings)
+      ? undefined
+      : this.settings.network?.egressProxy;
+  }
+
+  /**
+   * Create params for the sandbox a snapshot is built from. Snapshots are
+   * shared between sessions and keep the memory of the sandbox, so settings
+   * that can carry a caller's secrets (`envs`, `mcp`, `network`, `iam`,
+   * volumes, metadata) are left out. Each session's fork gets its own.
+   */
+  private snapshotCreateParams(): SandboxOpts {
+    if (isWrapSettings(this.settings)) {
+      return {};
+    }
+    const { template, mcp, timeoutMs, cpuCount, memoryMB } = this.settings;
+    return {
+      ...this.connectionOptions(),
+      template: template ?? (mcp != null ? 'mcp-gateway' : undefined),
+      timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      cpuCount,
+      memoryMB,
+    };
+  }
+
   /** setupCommands for create-new mode (empty when wrapping a sandbox). */
   private get setupCommands(): ReadonlyArray<string> {
     return isWrapSettings(this.settings) ? [] : this.settings.setupCommands ?? [];
@@ -307,7 +339,7 @@ export class E2BSandboxProvider {
     name: string,
     onFirstCreate: OnFirstCreate,
   ): Promise<void> {
-    const sandbox = await Sandbox.create(this.createParams(undefined));
+    const sandbox = await Sandbox.create(this.snapshotCreateParams());
     try {
       const restricted = new E2BSandboxSession(sandbox);
       for (const command of this.setupCommands) {
@@ -391,6 +423,7 @@ export class E2BSandboxProvider {
           workingDirectory,
           ports: this.advertisedPorts,
           ownsLifecycle: true,
+          egressProxy: this.egressProxy,
         });
       } catch (error) {
         await fork.kill().catch(() => {});
@@ -438,6 +471,7 @@ export class E2BSandboxProvider {
         workingDirectory,
         ports: this.advertisedPorts,
         ownsLifecycle: true,
+        egressProxy: this.egressProxy,
       });
     } catch (error) {
       await sandbox.kill().catch(() => {});
@@ -503,6 +537,7 @@ export class E2BSandboxProvider {
       connection: conn,
       timeoutMs: this.settings.timeoutMs,
       ports: this.advertisedPorts,
+      egressProxy: this.egressProxy,
       abortSignal: options.abortSignal,
     });
   };

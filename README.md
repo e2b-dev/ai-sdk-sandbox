@@ -133,6 +133,8 @@ const session = await agent.createSession({ sandboxSession });
 - `createE2BNetworkSandboxSession` takes the same options as `createE2BSandbox`, except that the E2B template is `e2bTemplate`, because the harness uses `template` for its own install recipe. Set `e2bTemplate` when the agent needs more tools or memory than the `base` template has.
 - E2B assigns sandbox ids, so you can't pick your own `sandboxId`. Store the one you get.
 - `resumeE2BNetworkSandboxSession` keeps the sandbox alive for `timeoutMs`, 30 minutes by default. Raise it for longer background tasks.
+- If you create the sandbox with a `network.egressProxy` that has credentials or TLS, pass the same `egressProxy` to `resumeE2BNetworkSandboxSession`. E2B doesn't return those secrets, and without them the network rules can't be changed safely.
+- The install snapshot is shared between sessions, so `setupCommands` can't read `envs` when you pass `template`.
 - E2B kills a sandbox when its timeout hits unless you set `lifecycle: { onTimeout: 'pause' }`.
 - The agent leaves the sandbox to you: call `sandboxSession.destroy()` when done.
 
