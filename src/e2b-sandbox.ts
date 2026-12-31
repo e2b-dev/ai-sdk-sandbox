@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/provider-utils';
 import { ConnectionConfig, Sandbox } from 'e2b';
-import type { ConnectionOpts, SandboxEgressProxyOpts, SandboxOpts } from 'e2b';
+import type {
+  ConnectionOpts,
+  SandboxEgressProxyOpts,
+  SandboxNetworkRules,
+  SandboxOpts,
+} from 'e2b';
 import packageJson from '../package.json' with { type: 'json' };
 import { E2BNetworkSandboxSession } from './e2b-network-sandbox-session';
 import { E2BSandboxSession } from './e2b-sandbox-session';
@@ -128,6 +133,10 @@ function isWrapSettings(
   settings: E2BSandboxSettings,
 ): settings is { sandbox: Sandbox; bridgePorts?: ReadonlyArray<number> } {
   return 'sandbox' in settings && settings.sandbox != null;
+}
+
+function ruleHosts(rules: SandboxNetworkRules | undefined): string[] {
+  return rules instanceof Map ? [...rules.keys()] : Object.keys(rules ?? {});
 }
 
 /** Read the live sandbox's working directory (provider-configurable). */
@@ -263,9 +272,10 @@ export class E2BSandboxProvider {
   /**
    * Create params for the sandbox a snapshot is built from. Snapshots are
    * shared between sessions, so only settings that define the install belong
-   * here. Per-session ones (`envs`, `mcp`, volumes, metadata) are applied to
-   * each session's fork. The network settings apply to the install too, and
-   * E2B doesn't carry them over from a snapshot.
+   * here. Per-session ones (`envs`, `mcp`, `iam`, `network.rules`, volumes,
+   * metadata) are applied to each session's fork. The other network settings
+   * apply to the install too. Rule hosts are kept, without their transforms,
+   * because `allowOut` can be a callback over them.
    */
   private snapshotCreateParams(): SandboxOpts {
     if (isWrapSettings(this.settings)) {
@@ -278,7 +288,6 @@ export class E2BSandboxProvider {
       cpuCount,
       memoryMB,
       network,
-      iam,
       allowInternetAccess,
     } = this.settings;
     return {
@@ -287,8 +296,16 @@ export class E2BSandboxProvider {
       timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
       cpuCount,
       memoryMB,
-      network,
-      iam,
+      ...(network != null
+        ? {
+            network: {
+              ...network,
+              rules: Object.fromEntries(
+                ruleHosts(network.rules).map((host) => [host, []]),
+              ),
+            },
+          }
+        : {}),
       allowInternetAccess,
     };
   }

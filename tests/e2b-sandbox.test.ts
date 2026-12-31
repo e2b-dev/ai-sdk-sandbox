@@ -719,14 +719,17 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
       template: 'base',
       envs: { TOKEN: 'secret' },
       metadata: { user: 'a' },
-      network: { allowOut: ['registry.npmjs.org'] },
+      network: {
+        allowOut: ['registry.npmjs.org'],
+        rules: { 'x.example': [{ transform: { headers: { a: 'secret' } } }] },
+      },
     }).createSession({ identity: 'shared', onFirstCreate: onFirstCreate() });
     const [build, fork] = createMock.mock.calls;
     expect(JSON.stringify(build)).not.toContain('secret');
     expect(build[0]).not.toHaveProperty('metadata');
     expect(build[0]).toMatchObject({
       template: 'base',
-      network: { allowOut: ['registry.npmjs.org'] },
+      network: { allowOut: ['registry.npmjs.org'], rules: { 'x.example': [] } },
     });
     expect(fork[1]).toMatchObject({ envs: { TOKEN: 'secret' } });
   });
