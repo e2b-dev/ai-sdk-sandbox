@@ -89,9 +89,14 @@ await sandboxSession.setNetworkPolicy?.({
 `addRequestTransformations()` adds without replacing. Headers in
 `transform.headers` are injected by E2B's egress proxy after the request
 leaves the sandbox, so real credentials never enter it — harness adapters
-use this automatically for their model API keys. E2B matches rules by host:
-a `path` matcher is applied host-wide, and `method`/`queryString`/`headers`
-matchers are rejected rather than silently widened. E2B allows one transform
+use this automatically for their model API keys.
+
+E2B matches rules by host. A `path` matcher is applied host-wide. So are the
+credential rules harness adapters send, which match a placeholder header and
+replace it with the real key: every HTTPS request from the sandbox to that host
+gets the key, whatever its method or path. Use a key scoped to what the agent
+may do. Any other `method`, `headers`, or `queryString` matcher is rejected
+rather than silently widened. E2B allows one transform
 rule per host, so multiple transformations for the same host are merged into
 one rule (later headers override earlier ones). Rules match the host
 exactly (a rule for `example.com` does not cover `www.example.com`) and the
@@ -101,28 +106,46 @@ authoritative over which hosts can be reached. See
 
 ### Running an agent (Claude Code, Codex, Pi)
 
+Requires `@ai-sdk/harness` 2.x. Create a sandbox, hand it to the agent, and give the agent a way to reattach to it later:
+
 ```ts
-const agent = new HarnessAgent({ harness: createClaudeCode() });
+import { HarnessAgent } from '@ai-sdk/harness/agent';
+import { createClaudeCode } from '@ai-sdk/harness-claude-code';
+import {
+  createE2BNetworkSandboxSession,
+  resumeE2BNetworkSandboxSession,
+} from '@e2b/ai-sdk-sandbox';
 
-const sandboxSession = await createE2BSandbox({
-  template: 'pnpm-base', // base image + pnpm + 2GB, built via build-template.ts
-  ports: [4000],
-}).createSession();
+const agent = new HarnessAgent({
+  harness: createClaudeCode({ backgroundTasks: true }),
+  getSandboxSession: ({ sandboxId, abortSignal }) =>
+    resumeE2BNetworkSandboxSession({ sandboxId, abortSignal }),
+});
 
+const sandboxSession = await createE2BNetworkSandboxSession({
+  template: await agent.getSandboxTemplate(), // the harness install, snapshotted once
+  lifecycle: { onTimeout: 'pause' }, // keep the files when the timeout hits
+});
 const session = await agent.createSession({ sandboxSession });
-// The agent leaves the sandbox to you: call sandboxSession.destroy() when done.
+// Store session.sandboxId to continue in another process.
 ```
 
-One thing to know about templates: the claude-code adapter installs its own pinned CLI and bridge inside the sandbox with pnpm (it doesn't use a system `claude`). That install pulls claude-code's ~238 MB native binary, and pnpm staging it peaks around 1.5 GB — so the sandbox needs pnpm **and** ~2 GB of RAM. E2B RAM is fixed at template-build time (you can't set it per sandbox), so build a 2 GB template with pnpm baked in via `examples/build-template.ts` and pass its name. A full, runnable version lives in `examples/harness.ts`.
+- `createE2BNetworkSandboxSession` takes the same options as `createE2BSandbox`, except that the E2B template is `e2bTemplate`, because the harness uses `template` for its own install recipe. Set `e2bTemplate` when the agent needs more tools or memory than the `base` template has.
+- E2B assigns sandbox ids, so you can't pick your own `sandboxId`. Store the one you get.
+- `resumeE2BNetworkSandboxSession` keeps the sandbox alive for `timeoutMs`, 30 minutes by default. Raise it for longer background tasks.
+- E2B kills a sandbox when its timeout hits unless you set `lifecycle: { onTimeout: 'pause' }`.
+- The agent leaves the sandbox to you: call `sandboxSession.destroy()` when done.
+
+A runnable version lives in `examples/harness.ts`.
 
 ## Good to know
 
 A few E2B-specific behaviors worth knowing:
 
 - `stop()` **pauses** the sandbox, so you can pick it back up later with `resumeSession`. `destroy()` kills it for good.
-- Resume works off a session-id tag in the sandbox metadata (E2B assigns the ids, so there's no name to look up), so pass a `sessionId` to `createSession` if you plan to resume.
+- `createE2BSandbox().resumeSession` works off a session-id tag in the sandbox metadata (E2B assigns the ids, so there's no name to look up), so pass a `sessionId` to `createSession` if you plan to resume.
 - `run` and `spawn` switch off E2B's 60-second per-command timeout, so long builds and background servers don't get cut off. The overall sandbox `timeoutMs` still applies.
-- When the harness passes `identity` + `onFirstCreate` (e.g. the claude-code/codex bootstrap), the setup runs **once**: it's captured as a snapshot and later sessions fork from it instead of re-running it. The snapshot is matched by name via `listSnapshots`, so even a cold start reuses it. For setup you control ahead of time, a prebuilt template is lighter.
+- When you pass the harness `template` (e.g. the claude-code/codex install), it runs **once**: it's captured as a snapshot and later sessions fork from it instead of re-running it. The snapshot is matched by name via `listSnapshots`, so even a cold start reuses it. For setup you control ahead of time, a prebuilt template is lighter.
 
 ## Examples
 
