@@ -712,19 +712,22 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
     expect(createMock).toHaveBeenCalledTimes(3); // 1 template + 2 forks
   });
 
-  it('keeps caller settings out of the shared snapshot', async () => {
+  it('builds the snapshot with the network settings but not the session settings', async () => {
     listSnapshotsMock.mockImplementation(() => snapshotPage([]));
     createMock.mockImplementation(async () => makeMockSandbox().sandbox);
     await createE2BSandbox({
       template: 'base',
       envs: { TOKEN: 'secret' },
       metadata: { user: 'a' },
-      network: { rules: { 'x.example': [{ transform: { headers: { a: 'secret' } } }] } },
+      network: { allowOut: ['registry.npmjs.org'] },
     }).createSession({ identity: 'shared', onFirstCreate: onFirstCreate() });
     const [build, fork] = createMock.mock.calls;
     expect(JSON.stringify(build)).not.toContain('secret');
     expect(build[0]).not.toHaveProperty('metadata');
-    expect(build[0]).toMatchObject({ template: 'base' });
+    expect(build[0]).toMatchObject({
+      template: 'base',
+      network: { allowOut: ['registry.npmjs.org'] },
+    });
     expect(fork[1]).toMatchObject({ envs: { TOKEN: 'secret' } });
   });
 
@@ -852,7 +855,16 @@ describe('network state kept across updates and resumes', () => {
     expect(spies.updateNetwork).toHaveBeenCalledWith(expect.objectContaining({ egressProxy }));
   });
 
-  it('set on a resumed session removes rules left by earlier sessions', async () => {
+  it('applies the given egressProxy even when the sandbox has none', async () => {
+    const { sandbox, spies } = sandboxWith({});
+    connectMock.mockResolvedValue(sandbox);
+    const egressProxy = { address: 'proxy:1080' };
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx', egressProxy });
+    await session.addRequestTransformations([rule]);
+    expect(spies.updateNetwork).toHaveBeenCalledWith(expect.objectContaining({ egressProxy }));
+  });
+
+  it('set on a resumed session replaces rules from earlier sessions', async () => {
     const { sandbox, spies } = sandboxWith({
       rules: { 'old.example.com': [{ transform: { headers: { a: 'revoked' } } }] },
     });

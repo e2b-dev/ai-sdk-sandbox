@@ -219,12 +219,12 @@ export class E2BNetworkSandboxSession
   private resolveEgressProxy(
     network: SandboxNetworkInfo | undefined,
   ): SandboxEgressProxyOpts | undefined {
+    if (this.egressProxy != null) {
+      return this.egressProxy;
+    }
     const current = network?.egressProxy;
     if (current == null) {
       return undefined;
-    }
-    if (this.egressProxy != null) {
-      return this.egressProxy;
     }
     if (current.username != null || current.tls != null) {
       throw new HarnessCapabilityUnsupportedError({

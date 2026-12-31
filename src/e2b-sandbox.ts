@@ -263,20 +263,33 @@ export class E2BSandboxProvider {
   /**
    * Create params for the sandbox a snapshot is built from. Snapshots are
    * shared between sessions, so only settings that define the install belong
-   * here. Per-session ones (`envs`, `mcp`, `network`, `iam`, volumes,
-   * metadata) are applied to each session's fork.
+   * here. Per-session ones (`envs`, `mcp`, volumes, metadata) are applied to
+   * each session's fork. The network settings apply to the install too, and
+   * E2B doesn't carry them over from a snapshot.
    */
   private snapshotCreateParams(): SandboxOpts {
     if (isWrapSettings(this.settings)) {
       return {};
     }
-    const { template, mcp, timeoutMs, cpuCount, memoryMB } = this.settings;
+    const {
+      template,
+      mcp,
+      timeoutMs,
+      cpuCount,
+      memoryMB,
+      network,
+      iam,
+      allowInternetAccess,
+    } = this.settings;
     return {
       ...this.connectionOptions(),
       template: template ?? (mcp != null ? 'mcp-gateway' : undefined),
       timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
       cpuCount,
       memoryMB,
+      network,
+      iam,
+      allowInternetAccess,
     };
   }
 
@@ -507,6 +520,7 @@ export class E2BSandboxProvider {
         workingDirectory,
         ports: this.settings.bridgePorts,
         ownsLifecycle: false,
+        resumed: true,
       });
     }
 
