@@ -1,56 +1,45 @@
 /**
- * Claude Code running inside an E2B sandbox via the AI SDK harness:
+ * Claude Code working inside an E2B sandbox via the AI SDK harness (2.x).
  *
- *   const agent = new HarnessAgent({ harness: createClaudeCode() });
- *   const sandboxSession = await createE2BSandbox().createSession();
- *   const session = await agent.createSession({ sandboxSession });
+ * The Agent SDK runs in this process and launches the `claude` CLI inside the
+ * sandbox. The API key stays here: the sandbox gets a placeholder, and E2B's
+ * egress proxy swaps in the real key.
  *
- * Claude Code runs *inside* an E2B sandbox; the host talks to it over the
- * harness bridge (a WebSocket to a port the sandbox exposes via getPortUrl).
- *
- * On first boot the adapter installs its own pinned claude-code CLI + bridge
- * inside the sandbox via pnpm (it doesn't use a system `claude`). That install
- * pulls claude-code's ~238MB native binary, and pnpm staging it peaks ~1.5GB, so
- * the sandbox needs ~2GB RAM and pnpm. E2B RAM is fixed at template-build time
- * (not per sandbox), so use a 2GB template with pnpm baked in: build
- * `pnpm-base` once with build-template.ts. Override via E2B_TEMPLATE.
+ * The first run installs the CLI and snapshots the result, so later runs start
+ * from the snapshot. Set E2B_TEMPLATE to boot from your own template.
  *
  * Run: E2B_API_KEY=... ANTHROPIC_API_KEY=... npx tsx --env-file-if-exists=.env examples/harness.ts
  */
 import { HarnessAgent } from '@ai-sdk/harness/agent';
 import { createClaudeCode } from '@ai-sdk/harness-claude-code';
-import { createE2BSandbox } from '@e2b/ai-sdk-sandbox';
+import {
+  createE2BNetworkSandboxSession,
+  resumeE2BNetworkSandboxSession,
+} from '@e2b/ai-sdk-sandbox';
 
 const agent = new HarnessAgent({
-  harness: createClaudeCode({
-    auth: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY! },
-    // First boot installs the claude-code CLI inside the sandbox via pnpm; give it room.
-    startupTimeoutMs: 300_000,
-  }),
+  // Background tasks keep running in the sandbox while the turn is open.
+  harness: createClaudeCode({ backgroundTasks: true }),
   model: process.env.MODEL ?? 'claude-haiku-4-5',
+  getSandboxSession: ({ sandboxId, abortSignal }) =>
+    resumeE2BNetworkSandboxSession({ sandboxId, abortSignal }),
 });
 
-const sandboxSession = await createE2BSandbox({
-  // Built by build-template.ts (base image + pnpm + 2GB RAM).
-  template: process.env.E2B_TEMPLATE ?? 'pnpm-base',
-  ports: [4000], // bridge port — the adapter binds to ports[0]
-  timeoutMs: 30 * 60 * 1000,
-}).createSession();
+console.log('Creating sandbox (the first run installs Claude Code)…');
+const sandboxSession = await createE2BNetworkSandboxSession({
+  e2bTemplate: process.env.E2B_TEMPLATE,
+  template: await agent.getSandboxTemplate(),
+});
 
-console.log('Creating harness session (boots Claude Code inside E2B)…');
 try {
   const session = await agent.createSession({ sandboxSession });
-  try {
-    const result = await agent.generate({
-      session,
-      prompt: 'Write fizzbuzz.js and run it with node. Show me the output.',
-    });
-    console.log('\n=== Claude Code result ===\n');
-    console.log(result.text);
-  } finally {
-    await session.destroy();
-  }
+  const result = await agent.generate({
+    session,
+    prompt: 'Write fizzbuzz.js and run it with node. Show me the output.',
+  });
+  console.log('\n=== Claude Code result ===\n');
+  console.log(result.text);
 } finally {
-  // The agent leaves a caller-provided sandbox running; kill it here.
+  // The agent leaves the sandbox running; kill it here.
   await sandboxSession.destroy();
 }

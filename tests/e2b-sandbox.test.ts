@@ -1,7 +1,12 @@
+import { createCredentialRequestTransformations } from '@ai-sdk/harness/utils';
 import type { Sandbox } from 'e2b';
 import { CommandExitError } from 'e2b';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createE2BSandbox, snapshotName } from '../src/e2b-sandbox';
+import {
+  createE2BNetworkSandboxSession,
+  resumeE2BNetworkSandboxSession,
+} from '../src/network-sandbox-session';
 
 /**
  * Wrap a result as a background CommandHandle — what `commands.run` returns under
@@ -358,6 +363,47 @@ describe('createE2BSandbox (wrap existing)', () => {
       expect(spies.updateNetwork).not.toHaveBeenCalled();
     });
 
+    it('applies harness credential rules host-wide', async () => {
+      const { sandbox, spies } = makeMockSandbox();
+      const session = await createE2BSandbox({ sandbox }).createSession();
+      // What the Claude Code adapter sends for AI Gateway auth.
+      await session.addRequestTransformations!(
+        createCredentialRequestTransformations({
+          matchUrl: 'https://ai-gateway.vercel.sh',
+          matchHeaders: { 'X-Api-Key': 'placeholder' },
+          transformHeaders: { 'x-api-key': 'sk-real' },
+          routes: [
+            { method: ['POST'], path: '/v1/messages' },
+            { method: ['GET'], path: '/v1/models' },
+          ],
+        }),
+      );
+      expect(spies.updateNetwork).toHaveBeenLastCalledWith({
+        rules: {
+          'ai-gateway.vercel.sh': [{ transform: { headers: { 'x-api-key': 'sk-real' } } }],
+        },
+      });
+    });
+
+    it.each([
+      ['a header the transform does not replace', { headers: [{ key: { exact: 'x-team' }, value: { exact: 'a' } }] }],
+      ['a non-exact header value', { headers: [{ key: { exact: 'authorization' }, value: { startsWith: 'Bearer' } }] }],
+      ['an empty header list', { headers: [] }],
+      ['a query string', { queryString: [{ key: { exact: 'a' } }] }],
+    ])('rejects a rule matching on %s', async (_name, match) => {
+      const { sandbox, spies } = makeMockSandbox();
+      const session = await createE2BSandbox({ sandbox }).createSession();
+      await expect(
+        session.addRequestTransformations!([
+          {
+            match: { host: 'api.openai.com', ...match },
+            transform: { headers: { Authorization: 'Bearer sk-real' } },
+          },
+        ]),
+      ).rejects.toThrow(/not supported/);
+      expect(spies.updateNetwork).not.toHaveBeenCalled();
+    });
+
     it('accepts a path matcher and applies the rule host-wide', async () => {
       const { sandbox, spies } = makeMockSandbox();
       const session = await createE2BSandbox({ sandbox }).createSession();
@@ -666,6 +712,33 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
     expect(createMock).toHaveBeenCalledTimes(3); // 1 template + 2 forks
   });
 
+  it.each([
+    ['uses the snapshot of a process that saved it first', true],
+    ['fails when no process saved it', false],
+  ])('when saving the snapshot fails, %s', async (_name, savedElsewhere) => {
+    const saved = [{ snapshotId: 'team/x:default', names: ['team/x'] }];
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    // Missing before the build and on the first check after the failed save.
+    listSnapshotsMock
+      .mockImplementation(() => snapshotPage(savedElsewhere ? saved : []))
+      .mockReturnValueOnce(snapshotPage([]))
+      .mockReturnValueOnce(snapshotPage([]));
+    const createSnapshot = vi.fn(async () => {
+      throw new Error('500: Error creating snapshot template');
+    });
+    createMock.mockImplementation(async () => makeMockSandbox({ createSnapshot }).sandbox);
+    const session = createE2BSandbox({}).createSession({
+      identity: 'raced',
+      onFirstCreate: onFirstCreate(),
+    });
+    const outcome = savedElsewhere
+      ? expect(session).resolves.toBeDefined()
+      : expect(session).rejects.toThrow(/500/);
+    await vi.advanceTimersByTimeAsync(31_000);
+    await outcome;
+  });
+
   it('without identity, keeps the fresh-create path (hook runs every time)', async () => {
     const sb = makeMockSandbox();
     createMock.mockResolvedValueOnce(sb.sandbox);
@@ -677,5 +750,50 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
     expect(sb.spies.createSnapshot).not.toHaveBeenCalled();
     expect(hook).toHaveBeenCalledTimes(1);
     expect(createMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('createE2BNetworkSandboxSession', () => {
+  it('boots e2bTemplate and exposes the E2B sandbox id', async () => {
+    createMock.mockResolvedValue(makeMockSandbox().sandbox);
+    const session = await createE2BNetworkSandboxSession({ e2bTemplate: 'my-template' });
+    expect(session.id).toBe('sbx_harness');
+    expect(createMock).toHaveBeenCalledWith(
+      expect.objectContaining({ template: 'my-template' }),
+    );
+  });
+
+  it('refuses a caller-chosen sandboxId', async () => {
+    await expect(
+      createE2BNetworkSandboxSession({ sandboxId: 'my-sandbox' }),
+    ).rejects.toThrow(/E2B assigns sandbox ids/);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it('prepares the harness template once per base template', async () => {
+    listSnapshotsMock.mockImplementation(() => snapshotPage([]));
+    createMock.mockImplementation(async () => makeMockSandbox().sandbox);
+    const prepare = vi.fn(async () => {});
+    const template = { identity: 'claude-code-1', prepare };
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'a' });
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'a' });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'b' });
+    expect(prepare).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('resumeE2BNetworkSandboxSession', () => {
+  it.each([
+    ['30 minutes by default', undefined, 30 * 60 * 1000],
+    ['the given timeoutMs', 1000, 1000],
+  ])('connects by id and keeps the sandbox alive for %s', async (_name, timeoutMs, expected) => {
+    connectMock.mockResolvedValue(makeMockSandbox().sandbox);
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx_harness', timeoutMs });
+    expect(session.id).toBe('sbx_harness');
+    expect(connectMock).toHaveBeenCalledWith(
+      'sbx_harness',
+      expect.objectContaining({ timeoutMs: expected }),
+    );
   });
 });

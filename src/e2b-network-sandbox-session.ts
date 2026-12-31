@@ -1,9 +1,9 @@
 import {
   HarnessCapabilityUnsupportedError,
-  type HarnessV1NetworkPolicy,
-  type HarnessV1NetworkSandboxSession,
-  type HarnessV1PortEndpoint,
-  type HarnessV1RequestTransformation,
+  type HarnessV2NetworkPolicy,
+  type HarnessV2NetworkSandboxSession,
+  type HarnessV2PortEndpoint,
+  type HarnessV2RequestTransformation,
 } from '@ai-sdk/harness';
 import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/provider-utils';
 import { ALL_TRAFFIC } from 'e2b';
@@ -18,7 +18,7 @@ import { E2BSandboxSession } from './e2b-sandbox-session';
 const E2B_PROVIDER_ID = 'e2b-sandbox';
 
 /**
- * `HarnessV1NetworkSandboxSession` backed by an E2B `Sandbox`. The provider's
+ * `HarnessV2NetworkSandboxSession` backed by an E2B `Sandbox`. The provider's
  * `createSession()` returns one of these. It extends {@link E2BSandboxSession}
  * with the infra surface (ports, lifecycle, network policy). It owns the
  * sandbox's lifecycle only when the provider created it; when the provider was
@@ -30,7 +30,7 @@ const E2B_PROVIDER_ID = 'e2b-sandbox';
  */
 export class E2BNetworkSandboxSession
   extends E2BSandboxSession
-  implements HarnessV1NetworkSandboxSession
+  implements HarnessV2NetworkSandboxSession
 {
   readonly id: string;
   readonly defaultWorkingDirectory: string;
@@ -65,13 +65,12 @@ export class E2BNetworkSandboxSession
   getPortEndpoint = async (options: {
     port: number;
     protocol?: 'http' | 'https' | 'ws';
-  }): Promise<HarnessV1PortEndpoint> => {
+  }): Promise<HarnessV2PortEndpoint> => {
     // E2B port URLs are public and carry auth in the URL itself, so the
     // endpoint needs no extra headers.
     return { url: await this.getPortUrl(options) };
   };
 
-  /** @deprecated Use `getPortEndpoint` instead. */
   getPortUrl = async (options: {
     port: number;
     protocol?: 'http' | 'https' | 'ws';
@@ -84,7 +83,7 @@ export class E2BNetworkSandboxSession
     return `${scheme}://${host}`;
   };
 
-  setNetworkPolicy = async (policy: HarnessV1NetworkPolicy): Promise<void> => {
+  setNetworkPolicy = async (policy: HarnessV2NetworkPolicy): Promise<void> => {
     const policyUpdate = toE2BNetworkUpdate(policy);
     await this.enqueueNetworkChange(() =>
       this.pushNetwork({ policy: policyUpdate, transformations: this.transformations }),
@@ -95,9 +94,13 @@ export class E2BNetworkSandboxSession
    * Replace the transformation rules this session manages. Credentials in
    * `transform.headers` are injected by E2B's egress proxy after the request
    * leaves the sandbox — the values never enter the sandbox itself.
+   *
+   * E2B matches by host only: `path` limits, and `method` limits on credential
+   * rules, are not enforced. Every HTTPS request to the host gets the headers,
+   * so use a credential that is safe for the whole host.
    */
   setRequestTransformations = async (
-    transformations: ReadonlyArray<HarnessV1RequestTransformation>,
+    transformations: ReadonlyArray<HarnessV2RequestTransformation>,
   ): Promise<void> => {
     const replacementTransformations = validateAndCopyTransformations(transformations);
     await this.enqueueNetworkChange(() =>
@@ -108,9 +111,12 @@ export class E2BNetworkSandboxSession
     );
   };
 
-  /** Add transformation rules without replacing the ones already managed. */
+  /**
+   * Add transformation rules without replacing the ones already managed.
+   * Applied host-wide, like {@link setRequestTransformations}.
+   */
   addRequestTransformations = async (
-    transformations: ReadonlyArray<HarnessV1RequestTransformation>,
+    transformations: ReadonlyArray<HarnessV2RequestTransformation>,
   ): Promise<void> => {
     const additionalTransformations = validateAndCopyTransformations(transformations);
     await this.enqueueNetworkChange(() =>
@@ -128,7 +134,7 @@ export class E2BNetworkSandboxSession
   // session-managed transformation rules. A per-session queue serializes the
   // replace-all updates, and state commits only after the update succeeds.
   private policyUpdate: SandboxNetworkUpdate | null = null;
-  private transformations: HarnessV1RequestTransformation[] = [];
+  private transformations: HarnessV2RequestTransformation[] = [];
   private baselinePromise: Promise<{
     network: SandboxNetworkInfo | undefined;
     // Top-level on SandboxInfo, not part of `network` — captured separately
@@ -167,7 +173,7 @@ export class E2BNetworkSandboxSession
 
   private pushNetwork = async (candidate: {
     policy: SandboxNetworkUpdate | null;
-    transformations: HarnessV1RequestTransformation[];
+    transformations: HarnessV2RequestTransformation[];
   }): Promise<void> => {
     const baseline = await this.getBaseline();
     // A policy set through this session replaces the baseline allow/deny
@@ -226,7 +232,7 @@ export class E2BNetworkSandboxSession
  */
 export function toE2BRules(
   existing: SandboxNetworkInfo['rules'] | undefined,
-  transformations: ReadonlyArray<HarnessV1RequestTransformation>,
+  transformations: ReadonlyArray<HarnessV2RequestTransformation>,
 ): SandboxNetworkRules | undefined {
   const headersByHost: Record<string, Record<string, string>> = {};
   for (const [host, rules] of Object.entries(existing ?? {})) {
@@ -261,21 +267,26 @@ export function toE2BRules(
  * `createCredentialRequestTransformation` emits `path` whenever the API base
  * URL has one (AI Gateway `/v1`, custom `ANTHROPIC_BASE_URL`), and a rejection
  * would make adapters fall back to forwarding real secrets into the sandbox.
- * `method`, `queryString`, and `headers` matchers cannot be enforced and are
- * rejected rather than silently widened. Note that a rules entry does not
- * allow egress by itself: under an allow-list policy the host must also be
- * reachable.
+ *
+ * Credential rules (see {@link isCredentialRule}) are applied host-wide too,
+ * including their `method`. Every other `method`, `queryString`, or `headers`
+ * matcher is rejected rather than silently widened. Note that a rules entry
+ * does not allow egress by itself: under an allow-list policy the host must
+ * also be reachable.
  */
 export function validateAndCopyTransformations(
-  transformations: ReadonlyArray<HarnessV1RequestTransformation>,
-): HarnessV1RequestTransformation[] {
+  transformations: ReadonlyArray<HarnessV2RequestTransformation>,
+): HarnessV2RequestTransformation[] {
   return transformations.map((transformation) => {
     const { host, path, method, queryString, headers } = transformation.match;
-    if (method != null || queryString != null || headers != null) {
+    const hasUnenforceableMatcher =
+      queryString != null ||
+      ((method != null || headers != null) && !isCredentialRule(transformation));
+    if (hasUnenforceableMatcher) {
       throw new HarnessCapabilityUnsupportedError({
         harnessId: E2B_PROVIDER_ID,
         message:
-          'E2B egress rules match requests by host (a path matcher is applied host-wide); method, queryString, and headers matchers are not supported.',
+          'E2B egress rules match requests by host (a path matcher is applied host-wide); queryString matchers, and method or headers matchers outside a credential placeholder rule, are not supported.',
       });
     }
     return {
@@ -285,9 +296,37 @@ export function validateAndCopyTransformations(
   });
 }
 
+/**
+ * Whether a rule swaps a credential placeholder for the real credential: every
+ * matched header has an exact name and value, and the transform overwrites it.
+ * This is what `createCredentialRequestTransformation` emits. The sandbox holds
+ * the placeholder, so dropping the header matcher grants it nothing new.
+ * Dropping `method` does: the credential then works for any method on the host.
+ */
+function isCredentialRule({
+  match,
+  transform,
+}: HarnessV2RequestTransformation): boolean {
+  const replaced = new Set(
+    Object.keys(transform.headers).map((name) => name.toLowerCase()),
+  );
+  return (
+    match.headers != null &&
+    match.headers.length > 0 &&
+    match.headers.every(
+      ({ key, value }) =>
+        key != null &&
+        'exact' in key &&
+        value != null &&
+        'exact' in value &&
+        replaced.has(key.exact.toLowerCase()),
+    )
+  );
+}
+
 /** Map the harness network policy onto an E2B network update. */
 export function toE2BNetworkUpdate(
-  policy: HarnessV1NetworkPolicy,
+  policy: HarnessV2NetworkPolicy,
 ): SandboxNetworkUpdate {
   switch (policy.mode) {
     case 'allow-all':

@@ -52,13 +52,13 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "@ai-sdk/harness": "^1.0.207",
-    "@ai-sdk/provider-utils": "^5.0.91",
-    "e2b": "^2.39.0"
+    "@ai-sdk/harness": "^2.0.14",
+    "@ai-sdk/provider-utils": "^5.0.99",
+    "e2b": "^2.68.0"
   },
   "devDependencies": {
-    "@ai-sdk/harness-claude-code": "^1.0.211",
-    "@ai-sdk/harness-codex": "^1.0.209",
+    "@ai-sdk/harness-claude-code": "^2.0.14",
+    "@ai-sdk/harness-codex": "^2.0.14",
     "@changesets/cli": "^2.27.0",
     "@types/node": "^25.9.3",
     "tsup": "^8.0.0",
