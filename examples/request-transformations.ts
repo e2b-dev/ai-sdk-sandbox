@@ -6,6 +6,7 @@
  * Run: E2B_API_KEY=... npx tsx --env-file-if-exists=.env examples/request-transformations.ts
  */
 import { randomUUID } from 'node:crypto';
+import { createCredentialRequestTransformation } from '@ai-sdk/harness/utils';
 import { createE2BSandbox } from '@e2b/ai-sdk-sandbox';
 
 const HOST = 'httpbin.org';
@@ -99,7 +100,23 @@ try {
     (e) => check('rejects method matcher', true, e.name)
   );
 
-  // 8. clear
+  // 8. credential rule: the placeholder is replaced at egress
+  await session.setRequestTransformations!([
+    createCredentialRequestTransformation({
+      matchUrl: `https://${HOST}`,
+      matchHeaders: { Authorization: 'Bearer placeholder' },
+      transformHeaders: { Authorization: `Bearer ${SECRET}` },
+    }),
+  ]);
+  const { stdout: brokered } = await session.run({
+    command: `curl -sS --max-time 20 -H 'Authorization: Bearer placeholder' https://${HOST}/headers`,
+  });
+  check(
+    'placeholder swapped for the secret',
+    JSON.parse(brokered).headers.Authorization === `Bearer ${SECRET}`
+  );
+
+  // 9. clear
   await session.setRequestTransformations!([]);
   const cleared = await headersSeen();
   check('empty set clears rules', cleared?.Authorization == null);

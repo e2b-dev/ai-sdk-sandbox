@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Experimental_SandboxSession as SandboxSession } from '@ai-sdk/provider-utils';
 import { ConnectionConfig, Sandbox } from 'e2b';
-import type { SandboxOpts } from 'e2b';
+import type {
+  ConnectionOpts,
+  SandboxEgressProxyOpts,
+  SandboxNetworkRules,
+  SandboxOpts,
+} from 'e2b';
 import packageJson from '../package.json' with { type: 'json' };
 import { E2BNetworkSandboxSession } from './e2b-network-sandbox-session';
 import { E2BSandboxSession } from './e2b-sandbox-session';
@@ -95,7 +100,10 @@ const IDENTITY_METADATA_KEY = 'aiSdkIdentity';
 
 const DEFAULT_WORKING_DIRECTORY = '/home/user';
 
-const SNAPSHOT_NAME_PREFIX = 'ai-sdk-harness';
+// Bump the version when what goes into a snapshot changes.
+const SNAPSHOT_NAME_PREFIX = 'ai-sdk-harness-v2';
+/** How long to wait for another process to finish saving the same snapshot. */
+const SNAPSHOT_RACE_WAIT_MS = 30_000;
 const SNAPSHOT_CACHE_KEY = Symbol.for('ai-sdk.harness.e2b-snapshot-names');
 type SnapshotNameCache = Map<string, Promise<string>>;
 
@@ -127,6 +135,10 @@ function isWrapSettings(
   return 'sandbox' in settings && settings.sandbox != null;
 }
 
+function ruleHosts(rules: SandboxNetworkRules | undefined): string[] {
+  return rules instanceof Map ? [...rules.keys()] : Object.keys(rules ?? {});
+}
+
 /** Read the live sandbox's working directory (provider-configurable). */
 async function resolveWorkingDirectory(
   sandbox: Sandbox,
@@ -143,6 +155,36 @@ async function resolveWorkingDirectory(
     abortSignal?.throwIfAborted();
     return DEFAULT_WORKING_DIRECTORY;
   }
+}
+
+/**
+ * Connect to an existing sandbox, resuming it when paused. The timeout is
+ * always sent: without it E2B applies its own default, which is shorter than
+ * ours and cuts off long-running work after a resume.
+ */
+export async function connectSession(options: {
+  sandboxId: string;
+  connection: ConnectionOpts;
+  timeoutMs?: number;
+  ports?: ReadonlyArray<number>;
+  egressProxy?: SandboxEgressProxyOpts;
+  abortSignal?: AbortSignal;
+}): Promise<E2BNetworkSandboxSession> {
+  const { sandboxId, connection, timeoutMs, ports, egressProxy, abortSignal } =
+    options;
+  const sandbox = await Sandbox.connect(sandboxId, {
+    ...connection,
+    timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+    ...(abortSignal ? { signal: abortSignal } : {}),
+  });
+  return new E2BNetworkSandboxSession({
+    sandbox,
+    workingDirectory: await resolveWorkingDirectory(sandbox, abortSignal),
+    ports,
+    ownsLifecycle: true,
+    egressProxy,
+    resumed: true,
+  });
 }
 
 export function createE2BSandbox(
@@ -221,6 +263,53 @@ export class E2BSandboxProvider {
     };
   }
 
+  private get egressProxy(): SandboxEgressProxyOpts | undefined {
+    return isWrapSettings(this.settings)
+      ? undefined
+      : this.settings.network?.egressProxy;
+  }
+
+  /**
+   * Create params for the sandbox a snapshot is built from. Snapshots are
+   * shared between sessions, so only settings that define the install belong
+   * here. Per-session ones (`envs`, `mcp`, `iam`, `network.rules`, volumes,
+   * metadata) are applied to each session's fork. The other network settings
+   * apply to the install too. Rule hosts are kept, without their transforms,
+   * because `allowOut` can be a callback over them.
+   */
+  private snapshotCreateParams(): SandboxOpts {
+    if (isWrapSettings(this.settings)) {
+      return {};
+    }
+    const {
+      template,
+      mcp,
+      timeoutMs,
+      cpuCount,
+      memoryMB,
+      network,
+      allowInternetAccess,
+    } = this.settings;
+    return {
+      ...this.connectionOptions(),
+      template: template ?? (mcp != null ? 'mcp-gateway' : undefined),
+      timeoutMs: timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      cpuCount,
+      memoryMB,
+      ...(network != null
+        ? {
+            network: {
+              ...network,
+              rules: Object.fromEntries(
+                ruleHosts(network.rules).map((host) => [host, []]),
+              ),
+            },
+          }
+        : {}),
+      allowInternetAccess,
+    };
+  }
+
   /** setupCommands for create-new mode (empty when wrapping a sandbox). */
   private get setupCommands(): ReadonlyArray<string> {
     return isWrapSettings(this.settings) ? [] : this.settings.setupCommands ?? [];
@@ -245,7 +334,7 @@ export class E2BSandboxProvider {
       // tied to any single caller's abort signal — one caller aborting must not
       // cancel a build others are awaiting. Callers abort their own *wait* via
       // `withAbort` at the call site. (Cross-process, two cold builds can race;
-      // both attach to the same snapshot name and are usable — one is wasted.)
+      // one is wasted and uses the other's snapshot, see `buildSnapshot`.)
       pending = (async () => {
         if (!(await this.snapshotExists(name))) {
           await this.buildSnapshot(name, onFirstCreate);
@@ -279,7 +368,7 @@ export class E2BSandboxProvider {
     name: string,
     onFirstCreate: OnFirstCreate,
   ): Promise<void> {
-    const sandbox = await Sandbox.create(this.createParams(undefined));
+    const sandbox = await Sandbox.create(this.snapshotCreateParams());
     try {
       const restricted = new E2BSandboxSession(sandbox);
       for (const command of this.setupCommands) {
@@ -291,7 +380,20 @@ export class E2BSandboxProvider {
         }
       }
       await onFirstCreate(restricted, {});
-      await sandbox.createSnapshot({ name, ...this.connectionOptions() });
+      try {
+        await sandbox.createSnapshot({ name, ...this.connectionOptions() });
+      } catch (error) {
+        // E2B fails all but one of the processes saving the same name at once,
+        // before the winner's snapshot is ready. The name covers the recipe, so
+        // that snapshot is equivalent: wait for it.
+        const deadline = Date.now() + SNAPSHOT_RACE_WAIT_MS;
+        while (!(await this.snapshotExists(name))) {
+          if (Date.now() >= deadline) {
+            throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
     } finally {
       // Best-effort cleanup; never block on a stuck kill during teardown.
       await sandbox.kill().catch(() => {});
@@ -350,6 +452,7 @@ export class E2BSandboxProvider {
           workingDirectory,
           ports: this.advertisedPorts,
           ownsLifecycle: true,
+          egressProxy: this.egressProxy,
         });
       } catch (error) {
         await fork.kill().catch(() => {});
@@ -397,6 +500,7 @@ export class E2BSandboxProvider {
         workingDirectory,
         ports: this.advertisedPorts,
         ownsLifecycle: true,
+        egressProxy: this.egressProxy,
       });
     } catch (error) {
       await sandbox.kill().catch(() => {});
@@ -433,6 +537,7 @@ export class E2BSandboxProvider {
         workingDirectory,
         ports: this.settings.bridgePorts,
         ownsLifecycle: false,
+        resumed: true,
       });
     }
 
@@ -457,20 +562,13 @@ export class E2BSandboxProvider {
       );
     }
 
-    // connect() auto-resumes a paused sandbox.
-    const sandbox = await Sandbox.connect(info.sandboxId, {
-      ...conn,
-      ...(options.abortSignal ? { signal: options.abortSignal } : {}),
-    });
-    const workingDirectory = await resolveWorkingDirectory(
-      sandbox,
-      options.abortSignal,
-    );
-    return new E2BNetworkSandboxSession({
-      sandbox,
-      workingDirectory,
+    return connectSession({
+      sandboxId: info.sandboxId,
+      connection: conn,
+      timeoutMs: this.settings.timeoutMs,
       ports: this.advertisedPorts,
-      ownsLifecycle: true,
+      egressProxy: this.egressProxy,
+      abortSignal: options.abortSignal,
     });
   };
 }

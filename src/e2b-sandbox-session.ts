@@ -90,8 +90,8 @@ export class E2BSandboxSession implements Experimental_SandboxSession {
       const result = await handle.wait();
       return {
         exitCode: result.exitCode,
-        stdout: result.stdout,
-        stderr: result.stderr,
+        stdout: result.stdout ?? '',
+        stderr: result.stderr ?? '',
       };
     } catch (error) {
       // The abort contract wants the abort reason surfaced, not E2B's error.

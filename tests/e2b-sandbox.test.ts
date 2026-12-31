@@ -1,7 +1,12 @@
+import { createCredentialRequestTransformations } from '@ai-sdk/harness/utils';
 import type { Sandbox } from 'e2b';
 import { CommandExitError } from 'e2b';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createE2BSandbox, snapshotName } from '../src/e2b-sandbox';
+import {
+  createE2BNetworkSandboxSession,
+  resumeE2BNetworkSandboxSession,
+} from '../src/network-sandbox-session';
 
 /**
  * Wrap a result as a background CommandHandle — what `commands.run` returns under
@@ -358,6 +363,47 @@ describe('createE2BSandbox (wrap existing)', () => {
       expect(spies.updateNetwork).not.toHaveBeenCalled();
     });
 
+    it('applies harness credential rules host-wide', async () => {
+      const { sandbox, spies } = makeMockSandbox();
+      const session = await createE2BSandbox({ sandbox }).createSession();
+      // What the Claude Code adapter sends for AI Gateway auth.
+      await session.addRequestTransformations!(
+        createCredentialRequestTransformations({
+          matchUrl: 'https://ai-gateway.vercel.sh',
+          matchHeaders: { 'X-Api-Key': 'placeholder' },
+          transformHeaders: { 'x-api-key': 'sk-real' },
+          routes: [
+            { method: ['POST'], path: '/v1/messages' },
+            { method: ['GET'], path: '/v1/models' },
+          ],
+        }),
+      );
+      expect(spies.updateNetwork).toHaveBeenLastCalledWith({
+        rules: {
+          'ai-gateway.vercel.sh': [{ transform: { headers: { 'x-api-key': 'sk-real' } } }],
+        },
+      });
+    });
+
+    it.each([
+      ['a header the transform does not replace', { headers: [{ key: { exact: 'x-team' }, value: { exact: 'a' } }] }],
+      ['a non-exact header value', { headers: [{ key: { exact: 'authorization' }, value: { startsWith: 'Bearer' } }] }],
+      ['an empty header list', { headers: [] }],
+      ['a query string', { queryString: [{ key: { exact: 'a' } }] }],
+    ])('rejects a rule matching on %s', async (_name, match) => {
+      const { sandbox, spies } = makeMockSandbox();
+      const session = await createE2BSandbox({ sandbox }).createSession();
+      await expect(
+        session.addRequestTransformations!([
+          {
+            match: { host: 'api.openai.com', ...match },
+            transform: { headers: { Authorization: 'Bearer sk-real' } },
+          },
+        ]),
+      ).rejects.toThrow(/not supported/);
+      expect(spies.updateNetwork).not.toHaveBeenCalled();
+    });
+
     it('accepts a path matcher and applies the rule host-wide', async () => {
       const { sandbox, spies } = makeMockSandbox();
       const session = await createE2BSandbox({ sandbox }).createSession();
@@ -666,6 +712,55 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
     expect(createMock).toHaveBeenCalledTimes(3); // 1 template + 2 forks
   });
 
+  it('builds the snapshot with the network settings but not the session settings', async () => {
+    listSnapshotsMock.mockImplementation(() => snapshotPage([]));
+    createMock.mockImplementation(async () => makeMockSandbox().sandbox);
+    await createE2BSandbox({
+      template: 'base',
+      envs: { TOKEN: 'secret' },
+      metadata: { user: 'a' },
+      network: {
+        allowOut: ['registry.npmjs.org'],
+        rules: { 'x.example': [{ transform: { headers: { a: 'secret' } } }] },
+      },
+    }).createSession({ identity: 'shared', onFirstCreate: onFirstCreate() });
+    const [build, fork] = createMock.mock.calls;
+    expect(JSON.stringify(build)).not.toContain('secret');
+    expect(build[0]).not.toHaveProperty('metadata');
+    expect(build[0]).toMatchObject({
+      template: 'base',
+      network: { allowOut: ['registry.npmjs.org'], rules: { 'x.example': [] } },
+    });
+    expect(fork[1]).toMatchObject({ envs: { TOKEN: 'secret' } });
+  });
+
+  it.each([
+    ['uses the snapshot of a process that saved it first', true],
+    ['fails when no process saved it', false],
+  ])('when saving the snapshot fails, %s', async (_name, savedElsewhere) => {
+    const saved = [{ snapshotId: 'team/x:default', names: ['team/x'] }];
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    // Missing before the build and on the first check after the failed save.
+    listSnapshotsMock
+      .mockImplementation(() => snapshotPage(savedElsewhere ? saved : []))
+      .mockReturnValueOnce(snapshotPage([]))
+      .mockReturnValueOnce(snapshotPage([]));
+    const createSnapshot = vi.fn(async () => {
+      throw new Error('500: Error creating snapshot template');
+    });
+    createMock.mockImplementation(async () => makeMockSandbox({ createSnapshot }).sandbox);
+    const session = createE2BSandbox({}).createSession({
+      identity: 'raced',
+      onFirstCreate: onFirstCreate(),
+    });
+    const outcome = savedElsewhere
+      ? expect(session).resolves.toBeDefined()
+      : expect(session).rejects.toThrow(/500/);
+    await vi.advanceTimersByTimeAsync(31_000);
+    await outcome;
+  });
+
   it('without identity, keeps the fresh-create path (hook runs every time)', async () => {
     const sb = makeMockSandbox();
     createMock.mockResolvedValueOnce(sb.sandbox);
@@ -677,5 +772,113 @@ describe('createE2BSandbox (per-identity snapshot reuse)', () => {
     expect(sb.spies.createSnapshot).not.toHaveBeenCalled();
     expect(hook).toHaveBeenCalledTimes(1);
     expect(createMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('createE2BNetworkSandboxSession', () => {
+  it('boots e2bTemplate and exposes the E2B sandbox id', async () => {
+    createMock.mockResolvedValue(makeMockSandbox().sandbox);
+    const session = await createE2BNetworkSandboxSession({ e2bTemplate: 'my-template' });
+    expect(session.id).toBe('sbx_harness');
+    expect(createMock).toHaveBeenCalledWith(
+      expect.objectContaining({ template: 'my-template' }),
+    );
+  });
+
+  it('refuses a caller-chosen sandboxId', async () => {
+    await expect(
+      createE2BNetworkSandboxSession({ sandboxId: 'my-sandbox' }),
+    ).rejects.toThrow(/E2B assigns sandbox ids/);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it('prepares the harness template once per base template', async () => {
+    listSnapshotsMock.mockImplementation(() => snapshotPage([]));
+    createMock.mockImplementation(async () => makeMockSandbox().sandbox);
+    const prepare = vi.fn(async () => {});
+    const template = { identity: 'claude-code-1', prepare };
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'a' });
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'a' });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    await createE2BNetworkSandboxSession({ template, e2bTemplate: 'b' });
+    expect(prepare).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('resumeE2BNetworkSandboxSession', () => {
+  it.each([
+    ['30 minutes by default', undefined, 30 * 60 * 1000],
+    ['the given timeoutMs', 1000, 1000],
+  ])('connects by id and keeps the sandbox alive for %s', async (_name, timeoutMs, expected) => {
+    connectMock.mockResolvedValue(makeMockSandbox().sandbox);
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx_harness', timeoutMs });
+    expect(session.id).toBe('sbx_harness');
+    expect(connectMock).toHaveBeenCalledWith(
+      'sbx_harness',
+      expect.objectContaining({ timeoutMs: expected }),
+    );
+  });
+});
+
+describe('network state kept across updates and resumes', () => {
+  const rule = {
+    match: { host: 'api.example.com' },
+    transform: { headers: { Authorization: 'Bearer new' } },
+  };
+  const sandboxWith = (network: Record<string, unknown>) =>
+    makeMockSandbox({ getInfo: vi.fn(async () => ({ network })) });
+
+  it('resends dnsServers and a proxy without credentials', async () => {
+    const { sandbox, spies } = sandboxWith({
+      dnsServers: ['1.1.1.1'],
+      egressProxy: { address: 'proxy:1080' },
+    });
+    connectMock.mockResolvedValue(sandbox);
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx' });
+    await session.addRequestTransformations([rule]);
+    expect(spies.updateNetwork).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dnsServers: ['1.1.1.1'],
+        egressProxy: { address: 'proxy:1080' },
+      }),
+    );
+  });
+
+  it('refuses to update rules when the proxy credentials are unknown', async () => {
+    const network = { egressProxy: { address: 'proxy:1080', username: 'u' } };
+    const { sandbox, spies } = sandboxWith(network);
+    connectMock.mockResolvedValue(sandbox);
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx' });
+    await expect(session.addRequestTransformations([rule])).rejects.toThrow(/egressProxy/);
+    expect(spies.updateNetwork).not.toHaveBeenCalled();
+
+    const egressProxy = { address: 'proxy:1080', username: 'u', password: 'p' };
+    const withProxy = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx', egressProxy });
+    await withProxy.addRequestTransformations([rule]);
+    expect(spies.updateNetwork).toHaveBeenCalledWith(expect.objectContaining({ egressProxy }));
+  });
+
+  it('applies the given egressProxy even when the sandbox has none', async () => {
+    const { sandbox, spies } = sandboxWith({});
+    connectMock.mockResolvedValue(sandbox);
+    const egressProxy = { address: 'proxy:1080' };
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx', egressProxy });
+    await session.addRequestTransformations([rule]);
+    expect(spies.updateNetwork).toHaveBeenCalledWith(expect.objectContaining({ egressProxy }));
+  });
+
+  it('set on a resumed session replaces rules from earlier sessions', async () => {
+    const { sandbox, spies } = sandboxWith({
+      rules: { 'old.example.com': [{ transform: { headers: { a: 'revoked' } } }] },
+    });
+    connectMock.mockResolvedValue(sandbox);
+    const session = await resumeE2BNetworkSandboxSession({ sandboxId: 'sbx' });
+    await session.addRequestTransformations([rule]);
+    expect(JSON.stringify(spies.updateNetwork.mock.lastCall)).toContain('revoked');
+    await session.setRequestTransformations([]);
+    await session.setNetworkPolicy({ mode: 'allow-all' });
+    for (const call of spies.updateNetwork.mock.calls.slice(1)) {
+      expect(JSON.stringify(call)).not.toContain('revoked');
+    }
   });
 });
