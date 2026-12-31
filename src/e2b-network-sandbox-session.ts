@@ -109,8 +109,7 @@ export class E2BNetworkSandboxSession
    * so use a credential that is safe for the whole host.
    *
    * On a resumed session this replaces every rule on the sandbox, including
-   * creation-time ones: E2B doesn't record which session added a rule, and
-   * keeping them all would leave a revoked credential active.
+   * creation-time ones: E2B doesn't record which session added a rule.
    */
   setRequestTransformations = async (
     transformations: ReadonlyArray<HarnessV2RequestTransformation>,

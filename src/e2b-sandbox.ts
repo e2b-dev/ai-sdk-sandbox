@@ -95,8 +95,7 @@ const IDENTITY_METADATA_KEY = 'aiSdkIdentity';
 
 const DEFAULT_WORKING_DIRECTORY = '/home/user';
 
-// Bump to stop reusing snapshots built by older versions. Up to 0.4.0 they
-// could contain the envs of the session that built them.
+// Bump the version when what goes into a snapshot changes.
 const SNAPSHOT_NAME_PREFIX = 'ai-sdk-harness-v2';
 /** How long to wait for another process to finish saving the same snapshot. */
 const SNAPSHOT_RACE_WAIT_MS = 30_000;
@@ -263,9 +262,9 @@ export class E2BSandboxProvider {
 
   /**
    * Create params for the sandbox a snapshot is built from. Snapshots are
-   * shared between sessions and keep the memory of the sandbox, so settings
-   * that can carry a caller's secrets (`envs`, `mcp`, `network`, `iam`,
-   * volumes, metadata) are left out. Each session's fork gets its own.
+   * shared between sessions, so only settings that define the install belong
+   * here. Per-session ones (`envs`, `mcp`, `network`, `iam`, volumes,
+   * metadata) are applied to each session's fork.
    */
   private snapshotCreateParams(): SandboxOpts {
     if (isWrapSettings(this.settings)) {
